@@ -242,7 +242,7 @@ button:focus-visible {
 }
 
 .dragable {
-  -webkit-app-region:drag;
+  -webkit-app-region: drag;
 }
 
 .tree-parent {
@@ -409,7 +409,7 @@ button:focus-visible {
 
 .sticky-header,
 .sticky-header * {
-  -webkit-app-region: drag;
+  -webkit-app-region: no-drag;
 }
 
 .topbar {
@@ -417,10 +417,8 @@ button:focus-visible {
 }
 
 .topbar :is(button, input, select, a, label, [role='button'], .search-box),
-.topbar :is(button, input, select, a, label, [role='button'], .search-box) *,
-.topbar .toolbar-stage,
-.topbar .toolbar-stage * {
-  -webkit-app-region: drag;
+.topbar :is(button, input, select, a, label, [role='button'], .search-box) * {
+  -webkit-app-region: no-drag;
 }
 
 .topbar {
