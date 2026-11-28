@@ -1,6 +1,7 @@
 import {
   FormEvent,
   MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
   ReactNode,
   useEffect,
   useRef,
@@ -18,6 +19,24 @@ interface PhotoPreviewState {
   photo: PhotoWithThumbnail;
   imageSrc: string | null;
 }
+
+interface PhotoZoomState {
+  scale: number;
+  x: number;
+  y: number;
+  isAnimating: boolean;
+}
+
+const minPhotoZoom = 1;
+const maxPhotoZoom = 5;
+const doubleClickPhotoZoom = 2.5;
+const photoPreviewInfoStorageKey = 'photos-organizer:preview-info-open';
+const defaultPhotoZoom: PhotoZoomState = {
+  scale: 1,
+  x: 0,
+  y: 0,
+  isAnimating: false,
+};
 
 interface ProfileMenuPosition {
   top: number;
@@ -158,6 +177,15 @@ function App() {
     null,
   );
   const [isPhotoPreviewClosing, setIsPhotoPreviewClosing] = useState(false);
+  const [isPhotoPreviewInfoOpen, setIsPhotoPreviewInfoOpen] = useState(() => {
+    try {
+      return (
+        window.localStorage.getItem(photoPreviewInfoStorageKey) !== 'false'
+      );
+    } catch {
+      return true;
+    }
+  });
   const [previewDimensions, setPreviewDimensions] = useState<{
     photoId: number;
     width: number;
@@ -188,6 +216,30 @@ function App() {
   const selectionAnchorId = useRef<number | null>(null);
   const photoPreviewLoadId = useRef(0);
   const photoPreviewCloseButton = useRef<HTMLButtonElement | null>(null);
+  const photoPreviewStageRef = useRef<HTMLDivElement | null>(null);
+  const photoPreviewWrapRef = useRef<HTMLDivElement | null>(null);
+  const photoPreviewImageRef = useRef<HTMLImageElement | null>(null);
+  const [photoZoom, setPhotoZoom] = useState<PhotoZoomState>(defaultPhotoZoom);
+  const [isPanningPhoto, setIsPanningPhoto] = useState(false);
+  const photoZoomRef = useRef<PhotoZoomState>(defaultPhotoZoom);
+  const activeTouchPointersRef = useRef<Map<number, { x: number; y: number }>>(
+    new Map(),
+  );
+  const pinchGestureRef = useRef<{
+    distance: number;
+    scale: number;
+    x: number;
+    y: number;
+    midX: number;
+    midY: number;
+  } | null>(null);
+  const panDragRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startX: number;
+    startY: number;
+  } | null>(null);
   const [isShiftPressed, setIsShiftPressed] = useState(false);
   const [hoveredPhotoId, setHoveredPhotoId] = useState<number | null>(null);
   const [collapsedHierarchyNodes, setCollapsedHierarchyNodes] = useState<
@@ -427,11 +479,366 @@ function App() {
     }
   }, [photos, photoPreview]);
 
-  useEffect(() => {
-    if (photoPreview) {
-      photoPreviewCloseButton.current?.focus();
+  const togglePhotoPreviewInfo = () => {
+    setIsPhotoPreviewInfoOpen((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(photoPreviewInfoStorageKey, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const updatePhotoZoom = (next: PhotoZoomState) => {
+    photoZoomRef.current = next;
+    setPhotoZoom(next);
+  };
+
+  const resetPhotoZoom = () => {
+    panDragRef.current = null;
+    pinchGestureRef.current = null;
+    activeTouchPointersRef.current.clear();
+    setIsPanningPhoto(false);
+    updatePhotoZoom(defaultPhotoZoom);
+  };
+
+  const clampPhotoZoomPan = (scale: number, x: number, y: number) => {
+    const stage = photoPreviewStageRef.current;
+    const wrap = photoPreviewWrapRef.current;
+    const image = photoPreviewImageRef.current;
+    if (!stage || !wrap || !image || scale <= minPhotoZoom) {
+      return { x: 0, y: 0 };
     }
+    const baseWidth = image.offsetWidth;
+    const baseHeight = image.offsetHeight;
+    if (baseWidth === 0 || baseHeight === 0) {
+      return { x: 0, y: 0 };
+    }
+
+    const stageRect = stage.getBoundingClientRect();
+    const wrapRect = wrap.getBoundingClientRect();
+    const offsetX =
+      wrapRect.left +
+      wrapRect.width / 2 -
+      (stageRect.left + stageRect.width / 2);
+    const offsetY =
+      wrapRect.top +
+      wrapRect.height / 2 -
+      (stageRect.top + stageRect.height / 2);
+
+    const scaledWidth = baseWidth * scale;
+    const scaledHeight = baseHeight * scale;
+
+    let nextX = 0;
+    if (scaledWidth > stageRect.width) {
+      const halfOverflowX = (scaledWidth - stageRect.width) / 2;
+      nextX = Math.max(
+        -halfOverflowX - offsetX,
+        Math.min(halfOverflowX - offsetX, x),
+      );
+    }
+
+    let nextY = 0;
+    if (scaledHeight > stageRect.height) {
+      const halfOverflowY = (scaledHeight - stageRect.height) / 2;
+      nextY = Math.max(
+        -halfOverflowY - offsetY,
+        Math.min(halfOverflowY - offsetY, y),
+      );
+    }
+
+    return { x: nextX, y: nextY };
+  };
+
+  const zoomPhotoAtPoint = (
+    targetScale: number,
+    clientX: number,
+    clientY: number,
+    isAnimating: boolean,
+  ) => {
+    const current = photoZoomRef.current;
+    const clampedScale = Math.min(
+      maxPhotoZoom,
+      Math.max(minPhotoZoom, targetScale),
+    );
+    if (
+      clampedScale <= minPhotoZoom ||
+      (clampedScale < 1.02 && targetScale < current.scale)
+    ) {
+      updatePhotoZoom({
+        scale: minPhotoZoom,
+        x: 0,
+        y: 0,
+        isAnimating,
+      });
+      return;
+    }
+
+    const wrap = photoPreviewWrapRef.current;
+    if (!wrap) {
+      updatePhotoZoom({
+        scale: clampedScale,
+        x: 0,
+        y: 0,
+        isAnimating,
+      });
+      return;
+    }
+
+    const wrapRect = wrap.getBoundingClientRect();
+    const pointX = clientX - (wrapRect.left + wrapRect.width / 2);
+    const pointY = clientY - (wrapRect.top + wrapRect.height / 2);
+    const imageX = (pointX - current.x) / current.scale;
+    const imageY = (pointY - current.y) / current.scale;
+    const rawX = pointX - imageX * clampedScale;
+    const rawY = pointY - imageY * clampedScale;
+    const clampedPan = clampPhotoZoomPan(clampedScale, rawX, rawY);
+
+    updatePhotoZoom({
+      scale: clampedScale,
+      x: clampedPan.x,
+      y: clampedPan.y,
+      isAnimating,
+    });
+  };
+
+  useEffect(() => {
+    resetPhotoZoom();
+    if (!photoPreview) {
+      return;
+    }
+    photoPreviewCloseButton.current?.focus();
+
+    const stage = photoPreviewStageRef.current;
+    if (!stage) {
+      return;
+    }
+
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+
+      if (event.ctrlKey) {
+        let deltaY = event.deltaY;
+        if (event.deltaMode === 1) {
+          deltaY *= 16;
+        } else if (event.deltaMode === 2) {
+          deltaY *= 100;
+        }
+        const clampedDelta = Math.max(-40, Math.min(40, deltaY));
+        const factor = Math.exp(-clampedDelta * 0.01);
+        zoomPhotoAtPoint(
+          photoZoomRef.current.scale * factor,
+          event.clientX,
+          event.clientY,
+          false,
+        );
+        return;
+      }
+
+      const current = photoZoomRef.current;
+      if (current.scale <= minPhotoZoom) {
+        return;
+      }
+      const deltaUnit = event.deltaMode === 1 ? 16 : 1;
+      const clampedPan = clampPhotoZoomPan(
+        current.scale,
+        current.x - event.deltaX * deltaUnit,
+        current.y - event.deltaY * deltaUnit,
+      );
+      updatePhotoZoom({
+        ...current,
+        x: clampedPan.x,
+        y: clampedPan.y,
+        isAnimating: false,
+      });
+    };
+
+    stage.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      stage.removeEventListener('wheel', handleWheel);
+    };
   }, [photoPreview?.photo.id]);
+
+  const handlePreviewImageDoubleClick = (
+    event: ReactMouseEvent<HTMLImageElement>,
+  ) => {
+    event.stopPropagation();
+    if (photoZoomRef.current.scale > 1.01) {
+      updatePhotoZoom({
+        scale: minPhotoZoom,
+        x: 0,
+        y: 0,
+        isAnimating: true,
+      });
+      return;
+    }
+    zoomPhotoAtPoint(doubleClickPhotoZoom, event.clientX, event.clientY, true);
+  };
+
+  const handlePreviewImagePointerDown = (
+    event: ReactPointerEvent<HTMLImageElement>,
+  ) => {
+    if (event.pointerType !== 'touch' && event.button !== 0) {
+      return;
+    }
+    if (
+      event.pointerType === 'touch' &&
+      activeTouchPointersRef.current.size >= 1
+    ) {
+      return;
+    }
+    if (photoZoomRef.current.scale <= minPhotoZoom) {
+      return;
+    }
+    event.currentTarget.setPointerCapture(event.pointerId);
+    panDragRef.current = {
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startX: photoZoomRef.current.x,
+      startY: photoZoomRef.current.y,
+    };
+    setIsPanningPhoto(true);
+  };
+
+  const handlePreviewWrapPointerDown = (
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) => {
+    if (event.pointerType !== 'touch') {
+      return;
+    }
+    activeTouchPointersRef.current.set(event.pointerId, {
+      x: event.clientX,
+      y: event.clientY,
+    });
+    if (activeTouchPointersRef.current.size === 2) {
+      panDragRef.current = null;
+      setIsPanningPhoto(false);
+      const [first, second] = Array.from(
+        activeTouchPointersRef.current.values(),
+      );
+      const distance = Math.hypot(second.x - first.x, second.y - first.y);
+      if (distance > 0) {
+        pinchGestureRef.current = {
+          distance,
+          scale: photoZoomRef.current.scale,
+          x: photoZoomRef.current.x,
+          y: photoZoomRef.current.y,
+          midX: (first.x + second.x) / 2,
+          midY: (first.y + second.y) / 2,
+        };
+      }
+    }
+  };
+
+  const handlePreviewWrapPointerMove = (
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) => {
+    if (
+      event.pointerType === 'touch' &&
+      activeTouchPointersRef.current.has(event.pointerId)
+    ) {
+      activeTouchPointersRef.current.set(event.pointerId, {
+        x: event.clientX,
+        y: event.clientY,
+      });
+
+      if (
+        activeTouchPointersRef.current.size === 2 &&
+        pinchGestureRef.current
+      ) {
+        const [first, second] = Array.from(
+          activeTouchPointersRef.current.values(),
+        );
+        const distance = Math.hypot(second.x - first.x, second.y - first.y);
+        const midX = (first.x + second.x) / 2;
+        const midY = (first.y + second.y) / 2;
+        const ratio = distance / pinchGestureRef.current.distance;
+        const nextScale = Math.min(
+          maxPhotoZoom,
+          Math.max(minPhotoZoom, pinchGestureRef.current.scale * ratio),
+        );
+
+        if (nextScale <= minPhotoZoom || (nextScale < 1.02 && ratio < 1)) {
+          updatePhotoZoom({
+            scale: minPhotoZoom,
+            x: 0,
+            y: 0,
+            isAnimating: false,
+          });
+          return;
+        }
+
+        const wrap = photoPreviewWrapRef.current;
+        if (!wrap) {
+          return;
+        }
+        const wrapRect = wrap.getBoundingClientRect();
+        const wrapCenterX = wrapRect.left + wrapRect.width / 2;
+        const wrapCenterY = wrapRect.top + wrapRect.height / 2;
+        const startPointX = pinchGestureRef.current.midX - wrapCenterX;
+        const startPointY = pinchGestureRef.current.midY - wrapCenterY;
+        const currentPointX = midX - wrapCenterX;
+        const currentPointY = midY - wrapCenterY;
+        const imageX =
+          (startPointX - pinchGestureRef.current.x) /
+          pinchGestureRef.current.scale;
+        const imageY =
+          (startPointY - pinchGestureRef.current.y) /
+          pinchGestureRef.current.scale;
+        const rawX = currentPointX - imageX * nextScale;
+        const rawY = currentPointY - imageY * nextScale;
+        const clampedPan = clampPhotoZoomPan(nextScale, rawX, rawY);
+
+        updatePhotoZoom({
+          scale: nextScale,
+          x: clampedPan.x,
+          y: clampedPan.y,
+          isAnimating: false,
+        });
+        return;
+      }
+    }
+
+    if (
+      panDragRef.current &&
+      panDragRef.current.pointerId === event.pointerId
+    ) {
+      const dx = event.clientX - panDragRef.current.startClientX;
+      const dy = event.clientY - panDragRef.current.startClientY;
+      const clampedPan = clampPhotoZoomPan(
+        photoZoomRef.current.scale,
+        panDragRef.current.startX + dx,
+        panDragRef.current.startY + dy,
+      );
+      updatePhotoZoom({
+        ...photoZoomRef.current,
+        x: clampedPan.x,
+        y: clampedPan.y,
+        isAnimating: false,
+      });
+    }
+  };
+
+  const handlePreviewWrapPointerEnd = (
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) => {
+    if (event.pointerType === 'touch') {
+      activeTouchPointersRef.current.delete(event.pointerId);
+      if (activeTouchPointersRef.current.size < 2) {
+        pinchGestureRef.current = null;
+      }
+    }
+    if (
+      panDragRef.current &&
+      panDragRef.current.pointerId === event.pointerId
+    ) {
+      panDragRef.current = null;
+      setIsPanningPhoto(false);
+    }
+  };
 
   const togglePhotoSelection = (photoId: number, updateAnchor = true) => {
     if (updateAnchor) {
@@ -2178,7 +2585,7 @@ function App() {
       {photoPreview &&
         createPortal(
           <div
-            className={`photo-preview-overlay${isPhotoPreviewClosing ? ' is-closing' : ''}`}
+            className={`photo-preview-overlay${isPhotoPreviewClosing ? ' is-closing' : ''}${isPhotoPreviewInfoOpen ? '' : ' is-info-closed'}`}
             role="dialog"
             aria-modal="true"
             aria-label={`Pratinjau ${photoPreview.photo.filename}`}
@@ -2198,6 +2605,7 @@ function App() {
           >
             <div
               className="photo-preview-stage"
+              ref={photoPreviewStageRef}
               onMouseDown={(event) => {
                 if (event.target === event.currentTarget) {
                   closePhotoPreview();
@@ -2213,6 +2621,61 @@ function App() {
               >
                 ←
               </button>
+              <div className="photo-preview-actions">
+                <button
+                  className="photo-preview-action photo-preview-action--danger"
+                  type="button"
+                  aria-label="Hapus foto"
+                  title="Hapus foto"
+                  onClick={() => void deletePhoto(photoPreview.photo)}
+                >
+                  <svg
+                    width="18"
+                    height="18"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 6h18" />
+                    <path d="M8 6V4h8v2" />
+                    <path d="M19 6l-1 14H6L5 6" />
+                    <path d="M10 11v6" />
+                    <path d="M14 11v6" />
+                  </svg>
+                </button>
+                <button
+                  className={`photo-preview-action${isPhotoPreviewInfoOpen ? ' is-active' : ''}`}
+                  type="button"
+                  aria-label={
+                    isPhotoPreviewInfoOpen
+                      ? 'Tutup info foto'
+                      : 'Buka info foto'
+                  }
+                  aria-expanded={isPhotoPreviewInfoOpen}
+                  title={isPhotoPreviewInfoOpen ? 'Tutup info' : 'Buka info'}
+                  onClick={togglePhotoPreviewInfo}
+                >
+                  <svg
+                    width="18"
+                    height="18"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="10" />
+                    <path d="M12 16v-4" />
+                    <path d="M12 8h.01" />
+                  </svg>
+                </button>
+              </div>
               <button
                 className="photo-preview-nav photo-preview-nav--previous"
                 type="button"
@@ -2228,16 +2691,30 @@ function App() {
               </button>
               <div
                 className="photo-preview-image-wrap"
+                ref={photoPreviewWrapRef}
                 key={photoPreview.photo.id}
                 onMouseDown={(event) => {
-                  if (event.target === event.currentTarget) {
+                  if (
+                    event.button === 0 &&
+                    event.target === event.currentTarget &&
+                    activeTouchPointersRef.current.size === 0
+                  ) {
                     closePhotoPreview();
                   }
                 }}
+                onPointerDown={handlePreviewWrapPointerDown}
+                onPointerMove={handlePreviewWrapPointerMove}
+                onPointerUp={handlePreviewWrapPointerEnd}
+                onPointerCancel={handlePreviewWrapPointerEnd}
               >
                 {photoPreview.imageSrc && (
                   <img
-                    className="photo-preview-image"
+                    ref={photoPreviewImageRef}
+                    className={`photo-preview-image${
+                      photoZoom.scale > minPhotoZoom ? ' is-zoomed' : ''
+                    }${isPanningPhoto ? ' is-panning' : ''}${
+                      photoZoom.isAnimating ? ' is-zoom-animating' : ''
+                    }`}
                     key={`${photoPreview.photo.id}-${
                       photoPreview.imageSrc === photoPreview.photo.thumbnail
                         ? 'thumbnail'
@@ -2246,6 +2723,11 @@ function App() {
                     src={photoPreview.imageSrc}
                     alt={photoPreview.photo.filename}
                     draggable={false}
+                    style={{
+                      transform: `translate3d(${photoZoom.x}px, ${photoZoom.y}px, 0) scale(${photoZoom.scale})`,
+                    }}
+                    onDoubleClick={handlePreviewImageDoubleClick}
+                    onPointerDown={handlePreviewImagePointerDown}
                     onLoad={(event) => {
                       setPreviewDimensions({
                         photoId: photoPreview.photo.id,
@@ -2278,7 +2760,10 @@ function App() {
               </p>
             </div>
 
-            <aside className="photo-preview-info">
+            <aside
+              className="photo-preview-info"
+              aria-hidden={!isPhotoPreviewInfoOpen}
+            >
               <div className="photo-preview-info-heading">
                 <h2>Info</h2>
               </div>
