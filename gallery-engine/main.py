@@ -9,9 +9,8 @@ from exiftool import extract_metadata
 # WORKER_COUNT = max(1, (os.cpu_count() or 1) - 1)
 WORKER_COUNT = 4
 
-executor = ThreadPoolExecutor(
-    max_workers=WORKER_COUNT
-)
+executor = ThreadPoolExecutor(max_workers=WORKER_COUNT)
+metadata_executor = ThreadPoolExecutor(max_workers=2)
 
 
 def process_command(command):
@@ -82,10 +81,12 @@ for line in sys.stdin:
 
         command_id = command.get("id")
 
-        future = executor.submit(
-            process_command,
-            command,
+        command_executor = (
+            metadata_executor
+            if command.get("action") == "extract_metadata"
+            else executor
         )
+        future = command_executor.submit(process_command, command)
 
         future.add_done_callback(
             lambda future, command_id=command_id:
